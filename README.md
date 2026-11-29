@@ -12,6 +12,9 @@ answers "how much traffic did we get, who was it, and how much of it broke?"
 It is built to be read in a code review: the tenancy rules, the aggregation strategy and the API key
 lifecycle are all explicit, tested and documented.
 
+**Live demo:** <https://insightboard-wine.vercel.app> — sign in with `demo@insightboard.dev` /
+`demo1234` (seeded data).
+
 ---
 
 ## Table of contents
@@ -21,6 +24,7 @@ lifecycle are all explicit, tested and documented.
 - [Features](#features)
 - [Tech stack](#tech-stack)
 - [Quick start](#quick-start)
+- [Deployment](#deployment)
 - [Environment variables](#environment-variables)
 - [API reference](#api-reference)
 - [Testing](#testing)
@@ -319,6 +323,31 @@ The compose file starts PostgreSQL 16, applies the migrations and serves the app
 | `npm run db:studio`     | Prisma Studio.                                                     |
 | `npm run rollup`        | Rebuild the rollups for every project (what a cron job would run). |
 | `npm run benchmark`     | Measure the rollup read path against raw aggregation.              |
+
+---
+
+## Deployment
+
+The live demo runs on **Vercel** with a **Neon** serverless PostgreSQL database:
+
+- **URL:** <https://insightboard-wine.vercel.app>
+- **Demo login:** `demo@insightboard.dev` / `demo1234`
+- **Database:** Neon Postgres. Migrations are applied with `prisma migrate deploy`; the demo data is
+  seeded once with `prisma db seed`. The runtime connection string uses the Neon pooler with
+  `pgbouncer=true` and `connection_limit=1`.
+- **Build:** Vercel runs `prisma generate && next build`; `postinstall` also regenerates the client.
+
+Environment variables configured on the Vercel project (Production, Preview and Development):
+
+| Variable          | Purpose                                         |
+| ----------------- | ----------------------------------------------- |
+| `DATABASE_URL`    | Neon pooled PostgreSQL connection string        |
+| `NEXTAUTH_URL`    | Public URL used to build OAuth callback URLs    |
+| `NEXTAUTH_SECRET` | Signs the JWT session cookies (32 random bytes) |
+
+Pushing to `main` triggers a production deployment; pull requests get preview URLs. The
+[GitHub Actions workflow](.github/workflows/ci.yml) runs lint, typecheck, unit tests, the production
+build and the Playwright suite before a change is considered good.
 
 ---
 
