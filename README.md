@@ -111,30 +111,18 @@ flowchart LR
     PAGES --> AGG
 ```
 
-**Request flow — ingestion**
+**Request flow — ingestion.** The client posts a batch with a bearer API key. The handler splits the key
+into its public prefix and secret, looks the prefix up through a unique index, and verifies the secret
+with a constant-time SHA-256 comparison. Zod validates each event individually, so a malformed event is
+reported by index instead of failing the batch. Valid events are inserted in 500-row chunks, and any
+bucket that was already rolled up is marked for rebuild. The endpoint replies `202` with the
+accepted/rejected counts.
 
-```
-client → POST /api/v1/events (Bearer <api key>)
-       → parseApiKey()            split the key into prefix + secret
-       → lookup ApiKey by prefix  unique index, O(1)
-       → verifyApiKey()           constant-time SHA-256 comparison
-       → Zod validation           per event, failures are reported by index
-       → INSERT into Event        createMany, chunked at 500 rows
-       → markDirtyBuckets()       flag rollups that need a rebuild
-       ← 202 { accepted, rejected, errors[] }
-```
-
-**Request flow — dashboard**
-
-```
-browser → /dashboard/projects/:id
-        → middleware               verifies the JWT (edge runtime, no database)
-        → getProjectStatsForUser() assertProjectAccess() resolves the workspace
-        → rollupProject()          refresh any bucket that is not rolled up yet
-        → SELECT from rollups      small, pre-aggregated tables
-        → buildTimeSeries()        pure functions produce the read model
-        → render server components + Recharts client charts
-```
+**Request flow — dashboard.** The middleware verifies the JWT at the edge without a database round
+trip. The server component then resolves the caller's workspace membership through
+`assertProjectAccess()`, refreshes any bucket that is not rolled up yet, reads the small rollup tables,
+and turns them into the read model with pure functions before rendering. Only the Recharts charts run
+on the client.
 
 ---
 
@@ -262,13 +250,8 @@ npx prisma migrate deploy   # apply the checked-in migration
 npx prisma db seed          # demo workspace, project, API key and 30 days of events
 ```
 
-The seed prints the demo credentials:
-
-```
-email:     demo@insightboard.dev
-password:  demo1234
-api key:   ib_live_abcdef012345_fgD93Wj7UpR9Bbykq6QuN8lHNbaUngDvX_RkH0RauwI
-```
+The seed prints the demo credentials: `demo@insightboard.dev` / `demo1234`, plus the demo API key
+`ib_live_abcdef012345_fgD93Wj7UpR9Bbykq6QuN8lHNbaUngDvX_RkH0RauwI`.
 
 ### 4. Run it
 
@@ -292,9 +275,7 @@ curl -X POST http://localhost:3000/api/v1/events \
   }'
 ```
 
-```json
-{ "accepted": 2, "rejected": 0, "errors": [] }
-```
+A successful batch returns `202` with `{ "accepted": 2, "rejected": 0, "errors": [] }`.
 
 ### Docker
 
@@ -416,54 +397,16 @@ Read the aggregated analytics for a project.
 **Authentication** — a session cookie (dashboard) or `Authorization: Bearer <api-key>`. An API key
 can only read the project it is bound to.
 
-**Response (`200`)**
+**Response (`200`)** — a single object with these fields:
 
-```jsonc
-{
-  "project": {
-    "id": "...",
-    "name": "Alpha Web",
-    "workspaceId": "...",
-    "workspaceName": "Acme Inc",
-  },
-  "range": {
-    "from": "2026-03-01T00:00:00.000Z",
-    "to": "2026-03-08T00:00:00.000Z",
-    "granularity": "day",
-  },
-  "totals": { "events": 2819, "errors": 301, "uniqueVisitors": 182, "errorRate": 0.1068 },
-  "timeSeries": [
-    {
-      "bucket": "2026-03-01T00:00:00.000Z",
-      "count": 442,
-      "errorCount": 53,
-      "uniqueVisitors": 154,
-      "errorRate": 0.1199,
-    },
-  ],
-  "topEvents": [
-    {
-      "name": "page_view",
-      "count": 1163,
-      "errorCount": 0,
-      "uniqueVisitors": 160,
-      "errorRate": 0,
-      "share": 0.4126,
-    },
-  ],
-  "recentEvents": [
-    {
-      "id": "...",
-      "name": "page_view",
-      "timestamp": "...",
-      "visitorId": "v-0042",
-      "sessionId": "s-3-42-1",
-      "isError": false,
-      "properties": { "path": "/pricing" },
-    },
-  ],
-}
-```
+| Field          | Shape  | Contents                                                                                           |
+| -------------- | ------ | -------------------------------------------------------------------------------------------------- |
+| `project`      | object | `id`, `name`, `workspaceId`, `workspaceName`                                                       |
+| `range`        | object | `from`, `to`, `granularity`                                                                        |
+| `totals`       | object | `events`, `errors`, `uniqueVisitors`, `errorRate` for the whole range                              |
+| `timeSeries`   | array  | one dense bucket per step: `bucket`, `count`, `errorCount`, `uniqueVisitors`, `errorRate`          |
+| `topEvents`    | array  | up to 10 event names: `name`, `count`, `errorCount`, `uniqueVisitors`, `errorRate`, `share`        |
+| `recentEvents` | array  | the latest 25 events: `id`, `name`, `timestamp`, `visitorId`, `sessionId`, `isError`, `properties` |
 
 | Status | When                                                                                              |
 | ------ | ------------------------------------------------------------------------------------------------- |
@@ -655,52 +598,21 @@ Postgres' connection limit.
 
 ## Project layout
 
-```
-prisma/
-  schema.prisma              data model
-  migrations/                checked-in SQL migrations
-  seed.ts                    demo workspace, project, API key and 30 days of events
-src/
-  app/
-    api/
-      auth/[...nextauth]/    Auth.js route handler
-      v1/events/             ingestion API
-      v1/stats/              query API
-      v1/keys/               API key management
-      health/                liveness probe
-    dashboard/               protected pages (server components)
-    login/                   sign-in page
-  components/
-    charts/                  Recharts panels and the shared chart chrome
-    dashboard/               project switcher, date filter, tables, shell
-    keys/                    API key manager (create / reveal once / revoke)
-    auth/                    login form, sign-out button
-    ui/                      stat card, client-only wrapper
-  lib/
-    aggregation.ts           pure bucketing and aggregation maths
-    api-key-service.ts       create / list / revoke / authenticate
-    api-key-types.ts         types shared with the client bundle
-    api-response.ts          error mapping and Zod error formatting
-    auth.ts                  NextAuth options
-    db.ts                    Prisma client singleton
-    date-range.ts            dashboard range presets
-    env.ts                   lazy, validated server environment
-    events.ts                ingestion service
-    format.ts                number / date formatting
-    keys.ts                  API key generation, hashing, verification
-    password.ts              bcrypt helpers
-    repositories/            Prisma backed tenancy repository
-    rollup.ts                bucket builder and watermark
-    session.ts               session helpers
-    stats.ts                 the analytics read model
-    tenancy.ts               isolation guard
-    validation.ts            Zod schemas for every boundary
-  middleware.ts              JWT protection for /dashboard/*
-  types/next-auth.d.ts       session type augmentation
-e2e/                         Playwright specs
-scripts/rollup.ts            rollup CLI (cron friendly)
-scripts/benchmark.ts         read-path and ingestion benchmark
-```
+| Path                        | What lives there                                                           |
+| --------------------------- | -------------------------------------------------------------------------- |
+| `prisma/`                   | `schema.prisma`, checked-in SQL migrations and the demo seed               |
+| `src/app/api/`              | Route handlers: Auth.js, health, events, stats and API-key management      |
+| `src/app/dashboard/`        | Protected server components: project list, project dashboard, key manager  |
+| `src/app/login/`            | Sign-in page                                                               |
+| `src/components/charts/`    | Recharts panels and the shared chart chrome                                |
+| `src/components/dashboard/` | Project switcher, date filter, tables and the app shell                    |
+| `src/components/keys/`      | API key manager (create / reveal once / revoke)                            |
+| `src/components/auth/`      | Login form and sign-out button                                             |
+| `src/components/ui/`        | Stat card and the client-only wrapper                                      |
+| `src/lib/`                  | Domain layer: tenancy, validation, keys, rollup, stats, env and formatting |
+| `src/middleware.ts`         | JWT protection for `/dashboard/*`                                          |
+| `e2e/`                      | Playwright specs                                                           |
+| `scripts/`                  | Rollup CLI and the read-path benchmark                                     |
 
 ---
 
