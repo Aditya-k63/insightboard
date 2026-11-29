@@ -1,5 +1,9 @@
 # InsightBoard
 
+[![CI](https://github.com/Aditya-k63/insightboard/actions/workflows/ci.yml/badge.svg)](https://github.com/Aditya-k63/insightboard/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Node 20+](https://img.shields.io/badge/node-20%2B-brightgreen.svg)](package.json)
+
 **InsightBoard is a multi-tenant product analytics service** — an events ingestion API, a
 pre-aggregated read model and an interactive dashboard. It is the kind of backend a Plausible or
 Amplitude clone exposes: a tiny SDK endpoint that accepts batches of events, and a dashboard that
@@ -20,6 +24,7 @@ lifecycle are all explicit, tested and documented.
 - [Environment variables](#environment-variables)
 - [API reference](#api-reference)
 - [Testing](#testing)
+- [Performance](#performance)
 - [Design decisions & trade-offs](#design-decisions--trade-offs)
 - [What I'd do next](#what-id-do-next)
 - [Project layout](#project-layout)
@@ -202,7 +207,7 @@ visitorId, sessionId }`.
 | Unit tests       | **Vitest + React Testing Library**           | Fast, no browser needed for `npm test`.                                                                  |
 | E2E tests        | **Playwright**                               | Real browser flows for login, dashboard and ingestion.                                                   |
 | Lint / format    | **ESLint (next/core-web-vitals) + Prettier** | Same rules locally and in CI.                                                                            |
-| CI               | **GitHub Actions**                           | `npm ci → migrate → seed → lint → typecheck → test → build`.                                             |
+| CI               | **GitHub Actions**                           | `npm ci → migrate → seed → lint → typecheck → test → build`, plus a Playwright E2E job.                  |
 
 ---
 
@@ -217,7 +222,7 @@ visitorId, sessionId }`.
 ### 1. Install
 
 ```bash
-git clone https://github.com/<your-username>/insightboard.git
+git clone https://github.com/Aditya-k63/insightboard.git
 cd insightboard
 npm install
 ```
@@ -313,6 +318,7 @@ The compose file starts PostgreSQL 16, applies the migrations and serves the app
 | `npm run db:seed`       | Reset and reseed the demo data.                                    |
 | `npm run db:studio`     | Prisma Studio.                                                     |
 | `npm run rollup`        | Rebuild the rollups for every project (what a cron job would run). |
+| `npm run benchmark`     | Measure the rollup read path against raw aggregation.              |
 
 ---
 
@@ -496,6 +502,43 @@ npm run test:e2e
 
 ---
 
+## Performance
+
+`npm run benchmark` measures the read path instead of asserting it. It picks the busiest seeded
+project, then creates a synthetic project (200,000 events by default — override with
+`BENCHMARK_SCALE_EVENTS`), builds its rollups and times three queries 25 times each after 5 warmups:
+
+- **Rollup reads** — the two rollup queries `GET /api/v1/stats` issues.
+- **Full dashboard path** — the rollups plus the exact distinct-visitor count and the recent-events
+  feed.
+- **Raw aggregation** — one SQL statement that computes the same per-bucket counts, error counts and
+  distinct visitors directly from `Event`, with no rollups.
+
+Measured on a local PostgreSQL 18 instance (Windows, Node 24), median of 25 runs:
+
+| Events              | Rollup reads | Full dashboard | Raw aggregation | Rollup vs raw |
+| ------------------- | -----------: | -------------: | --------------: | ------------: |
+| 10,592 (seeded)     |      34.8 ms |        40.9 ms |         31.5 ms |          0.9x |
+| 200,000 (synthetic) |      43.5 ms |       259.9 ms |        857.7 ms |     **19.7x** |
+
+Two things are worth reading from that table:
+
+- At ~10k events the rollup and the raw scan are equivalent — Postgres is fast enough that
+  pre-aggregation is pure overhead. The rollup starts to pay off as the table grows: at 200k events
+  the stats query is **19.7x** faster.
+- The full dashboard path is slower than the rollup reads alone because it still runs the exact
+  `COUNT(DISTINCT visitorId)` over raw events (see [trade-off #2](#design-decisions--trade-offs)).
+  That query, not the rollup, is the next bottleneck — which is why an approximate distinct count is
+  on the roadmap.
+
+Ingestion (`ingestEvents`, 5,000 events in 500-row chunks) sustains roughly **8,300 events/s** on the
+same machine.
+
+> These are single-machine numbers from a seeded dataset, not a load test. They show the shape of the
+> curve and keep the README honest; they are not a production capacity claim.
+
+---
+
 ## Design decisions & trade-offs
 
 **1. Pre-aggregated rollups instead of scanning raw events.**
@@ -504,7 +547,8 @@ aggregating tens of thousands of rows on every page load. Events are therefore f
 `EventRollup` (project, bucket, event name) and `VisitorRollup` (project, bucket) and the read path
 only touches those. _Trade-off:_ the data is only as fresh as the last rollup, so the service
 refreshes the affected buckets on read (bounded by a watermark) and a cron job (`npm run rollup`) can
-do it ahead of time.
+do it ahead of time. The [benchmark](#performance) measures the payoff: at 200k events the rollup read
+is **19.7x** faster than the equivalent raw aggregation.
 
 **2. Distinct visitor counts are not additive, so they are not faked.**
 A visitor active in three hourly buckets would be counted three times if the buckets were summed.
@@ -570,6 +614,13 @@ Postgres' connection limit.
    the `GROUP BY` queries; a second datasource would let the project run on a serverless database.
 8. **OpenTelemetry.** The ingestion and rollup paths should emit traces so a slow dashboard can be
    traced back to the query that caused it.
+9. **Approximate distinct visitors (HyperLogLog).** The benchmark shows the exact
+   `COUNT(DISTINCT visitorId)` is what dominates the dashboard at scale, not the rollup. A
+   per-bucket sketch merged on read would make the range total a rollup query too, at the cost of a
+   small error bound.
+10. **Upgrade the toolchain majors.** `npm audit` still flags advisories that are only fixed in
+    Next 16 and Vitest 5. They are dev-time or image-optimiser issues and this app does not use
+    `next/image` remote patterns, but the Next 15/16 migration is the honest fix.
 
 ---
 
@@ -619,6 +670,7 @@ src/
   types/next-auth.d.ts       session type augmentation
 e2e/                         Playwright specs
 scripts/rollup.ts            rollup CLI (cron friendly)
+scripts/benchmark.ts         read-path and ingestion benchmark
 ```
 
 ---
